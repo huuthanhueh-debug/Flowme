@@ -99,7 +99,7 @@ import androidx.compose.ui.semantics.semantics
 
 @SuppressLint("BatteryLife")
 @Composable
-fun HomeScreen(onOpenConv: (Long) -> Unit, onOpenSettings: () -> Unit) {
+fun HomeScreen(onOpenConv: (Long) -> Unit, onOpenSettings: () -> Unit, onOpenMemory: (Int) -> Unit = {}) {
     val ctx = LocalContext.current
     // Không đọc mức âm lượng ở đây (tránh vẽ lại cả màn hình 8 lần/giây) – chỉ nút tròn đọc mức âm
     val st by remember { RecorderState.state.map { it.copy(level = 0f) }.distinctUntilChanged() }
@@ -240,6 +240,10 @@ fun HomeScreen(onOpenConv: (Long) -> Unit, onOpenSettings: () -> Unit) {
                 StatBox(painterResource(R.drawable.ic_chat), "Cuộc hội thoại", convToday.toString(), Modifier.weight(1f))
                 StatBox(rememberVectorPainter(Icons.Filled.Refresh), "Chờ xử lý", pending.toString(), Modifier.weight(1f))
             }
+        }
+        item {
+            val weekStart = dayStart - (Fmt.zdt(now).dayOfWeek.value - 1) * 86_400_000L
+            MemoryHomeCard(weekStart, onOpenMemory)
         }
         item { SectionTitle("Bản ghi gần nhất") }
         if (latest.isEmpty()) {

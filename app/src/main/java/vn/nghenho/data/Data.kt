@@ -17,6 +17,9 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.OnConflictStrategy
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -129,6 +132,45 @@ data class ChatMsg(
     val createdAt: Long = System.currentTimeMillis(),
 )
 
+// ───────────────────────── Bộ nhớ dài hạn (2.1.0) ─────────────────────────
+
+object MemoryStatus {
+    const val ACTIVE = 0
+    const val DONE = 1      // mục tiêu đã hoàn thành
+    const val RETIRED = 2   // không còn đúng / đã cũ
+}
+
+object MemoryKind {
+    const val FACT = "fact"       // về người dùng: sở thích, thói quen, công việc, gia đình…
+    const val PERSON = "person"   // về một người quen
+    const val DATE = "date"       // ngày quan trọng
+    const val GOAL = "goal"       // mục tiêu / dự án dài hạn
+    val ALL = listOf(FACT, PERSON, DATE, GOAL)
+}
+
+/** Một điều Flowme ghi nhớ lâu dài – sống tiếp kể cả khi cuộc hội thoại gốc đã bị xoá. */
+@Entity(tableName = "memories", indices = [Index("kind"), Index("status"), Index("key")])
+data class MemoryItem(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val kind: String,
+    val subject: String = "",
+    val text: String,
+    /** Khoá chuẩn hoá (không dấu, gạch nối) để gộp trùng. */
+    val key: String = "",
+    val importance: Int = 2,
+    val status: Int = MemoryStatus.ACTIVE,
+    val pinned: Boolean = false,
+    val manual: Boolean = false,
+    val mentions: Int = 1,
+    val firstSeen: Long,
+    val lastSeen: Long,
+    val updatedAt: Long = lastSeen,
+)
+
+/** Cuộc hội thoại nào đã nhắc tới điều này (dòng thời gian / nguồn). */
+@Entity(tableName = "memory_sources", primaryKeys = ["memoryId", "conversationId"], indices = [Index("conversationId")])
+data class MemorySource(val memoryId: Long, val conversationId: Long, val at: Long)
+
 // ───────────────────────── Truy vấn ─────────────────────────
 
 @Dao
@@ -228,6 +270,56 @@ abstract class MemDao {
     @Query("SELECT * FROM chat ORDER BY id DESC LIMIT :n") abstract fun lastChat(n: Int): List<ChatMsg>
     @Query("DELETE FROM chat") abstract fun clearChat()
 
+    // Bộ nhớ dài hạn
+    @Insert abstract fun insertMemory(m: MemoryItem): Long
+    @Update abstract fun updateMemory(m: MemoryItem)
+    @Query("SELECT * FROM memories WHERE id = :id") abstract fun memory(id: Long): MemoryItem?
+    @Query("SELECT * FROM memories") abstract fun allMemories(): List<MemoryItem>
+    @Query("SELECT * FROM memories ORDER BY pinned DESC, status, lastSeen DESC") abstract fun memoriesFlow(): Flow<List<MemoryItem>>
+    @Query("SELECT * FROM memories WHERE status != 2 AND (text LIKE :q OR subject LIKE :q) ORDER BY lastSeen DESC LIMIT :limit")
+    abstract fun searchMemories(q: String, limit: Int): List<MemoryItem>
+    @Query("SELECT COUNT(*) FROM memories WHERE status = 0") abstract fun activeMemoryCountFlow(): Flow<Int>
+    @Query("SELECT COUNT(*) FROM memories WHERE status = 0 AND kind = 'goal'") abstract fun activeGoalCountFlow(): Flow<Int>
+    @Query("SELECT COUNT(*) FROM memories WHERE firstSeen >= :from") abstract fun memoriesSinceFlow(from: Long): Flow<Int>
+    @Query("DELETE FROM memories WHERE id = :id") abstract fun deleteMemoryRow(id: Long)
+    @Query("DELETE FROM memories") abstract fun deleteAllMemoryRows()
+    @Insert(onConflict = OnConflictStrategy.REPLACE) abstract fun insertMemorySource(s: MemorySource)
+    @Query("SELECT * FROM memory_sources WHERE memoryId = :id ORDER BY at DESC") abstract fun sourcesOfMemory(id: Long): List<MemorySource>
+    @Query("SELECT * FROM memory_sources ORDER BY at DESC") abstract fun memorySourcesFlow(): Flow<List<MemorySource>>
+    @Query("DELETE FROM memory_sources WHERE memoryId = :id") abstract fun deleteSourcesOfMemory(id: Long)
+    @Query("DELETE FROM memory_sources WHERE conversationId = :cid") abstract fun deleteMemorySourcesOfConv(cid: Long)
+    @Query("DELETE FROM memory_sources") abstract fun deleteAllMemorySources()
+    /** Hội thoại đã tóm tắt TRƯỚC khi có bộ nhớ dài hạn – để "Học lại từ hội thoại cũ". */
+    @Query("SELECT * FROM conversations WHERE status = 2 AND trivial = 0 AND processedAt < :before AND id > :afterId ORDER BY id LIMIT :limit")
+    abstract fun backfillCandidates(before: Long, afterId: Long, limit: Int): List<Conversation>
+    @Query("SELECT COUNT(*) FROM conversations WHERE status = 2 AND trivial = 0 AND processedAt < :before AND id > :afterId")
+    abstract fun backfillCountFlow(before: Long, afterId: Long): Flow<Int>
+
+    /** Ghi kết quả gộp trí nhớ: mỗi mục kèm id cuộc hội thoại nguồn (0 = không có). Trả về id các mục mới. */
+    @Transaction
+    open fun saveMemories(inserts: List<Pair<MemoryItem, Long>>, updates: List<Pair<MemoryItem, Long>>, at: Long): List<Long> {
+        val ids = inserts.map { (m, src) ->
+            insertMemory(m).also { id -> if (src > 0) insertMemorySource(MemorySource(id, src, at)) }
+        }
+        updates.forEach { (m, src) ->
+            updateMemory(m)
+            if (src > 0) insertMemorySource(MemorySource(m.id, src, at))
+        }
+        return ids
+    }
+
+    @Transaction
+    open fun forgetMemory(id: Long) {
+        deleteSourcesOfMemory(id)
+        deleteMemoryRow(id)
+    }
+
+    @Transaction
+    open fun clearAllMemories() {
+        deleteAllMemorySources()
+        deleteAllMemoryRows()
+    }
+
     @Transaction
     open fun replaceTranscript(chunk: Chunk, segs: List<Segment>) {
         deleteSegmentsOfChunk(chunk.id)
@@ -250,20 +342,46 @@ abstract class MemDao {
         deleteChunksOfConv(cid)
         if (keepOpenActions) deleteDoneActionsOf(cid) else deleteActionsOf(cid)
         deleteEventsOf(cid)
+        // Bộ nhớ dài hạn KHÔNG bị xoá theo – chỉ bỏ liên kết tới cuộc hội thoại không còn
+        deleteMemorySourcesOfConv(cid)
         deleteConv(cid)
     }
 }
 
 @Database(
-    entities = [Conversation::class, Chunk::class, Segment::class, ActionItem::class, CalEvent::class, ChatMsg::class],
-    version = 1,
+    entities = [
+        Conversation::class, Chunk::class, Segment::class, ActionItem::class, CalEvent::class, ChatMsg::class,
+        MemoryItem::class, MemorySource::class,
+    ],
+    version = 2,
     exportSchema = false,
 )
 abstract class AppDb : RoomDatabase() {
     abstract fun dao(): MemDao
 
     companion object {
-        fun create(ctx: Context): AppDb = Room.databaseBuilder(ctx, AppDb::class.java, "nghenho.db").build()
+        /** v1 → v2 (Flowme 2.1.0): chỉ THÊM 2 bảng bộ nhớ dài hạn, không đụng dữ liệu cũ. */
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `memories` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `kind` TEXT NOT NULL, " +
+                        "`subject` TEXT NOT NULL, `text` TEXT NOT NULL, `key` TEXT NOT NULL, `importance` INTEGER NOT NULL, " +
+                        "`status` INTEGER NOT NULL, `pinned` INTEGER NOT NULL, `manual` INTEGER NOT NULL, `mentions` INTEGER NOT NULL, " +
+                        "`firstSeen` INTEGER NOT NULL, `lastSeen` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_kind` ON `memories` (`kind`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_status` ON `memories` (`status`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_key` ON `memories` (`key`)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `memory_sources` (`memoryId` INTEGER NOT NULL, `conversationId` INTEGER NOT NULL, " +
+                        "`at` INTEGER NOT NULL, PRIMARY KEY(`memoryId`, `conversationId`))"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memory_sources_conversationId` ON `memory_sources` (`conversationId`)")
+            }
+        }
+
+        fun create(ctx: Context, name: String = "nghenho.db"): AppDb =
+            Room.databaseBuilder(ctx, AppDb::class.java, name).addMigrations(MIGRATION_1_2).build()
     }
 }
 
@@ -301,6 +419,13 @@ class Settings(ctx: Context) {
      */
     fun draft(key: String): String = p.getString("draft_$key", "") ?: ""
     fun setDraft(key: String, text: String) { p.edit().putString("draft_$key", text).apply() }
+
+    // Bộ nhớ dài hạn (2.1.0)
+    var memoryEnabled by BoolP("memory_enabled", true)
+    /** Thời điểm bắt đầu có bộ nhớ dài hạn trên máy này (hội thoại tóm tắt trước đó là "cũ", có thể học lại). */
+    var memorySince by LongP("memory_since", 0L)
+    /** "Học lại từ hội thoại cũ" đã đọc tới cuộc hội thoại id này. */
+    var memoryBackfillUpto by LongP("memory_backfill_upto", 0L)
 
     var userName by Str("user_name", "")
     /** vi_en = Việt + English (giữ nguyên ngôn ngữ gốc khi nói xen kẽ), vi, en, auto */

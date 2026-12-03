@@ -32,7 +32,7 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * Chạy trên thiết bị/máy ảo. Bài pipeline cần máy chủ AI giả lập (chuẩn OpenAI) ở http://10.0.2.2:8765/v1.
+ * Chạy trên thiết bị/máy ảo. Bài pipeline cần máy chủ AI giả lập (chuẩn OpenAI) ở http://10.0.2.2:8766/v1.
  */
 @RunWith(AndroidJUnit4::class)
 class DeviceTest {
@@ -105,7 +105,7 @@ class DeviceTest {
         val s = App.settings
         s.sttProvider = "custom"; s.sttModel = "whisper-1"
         s.llmProvider = "custom"; s.llmModel = "mock-llm"
-        s.customBaseUrl = "http://10.0.2.2:8765/v1"
+        s.customBaseUrl = "http://10.0.2.2:8766/v1"
         s.language = "vi_en"; s.summaryLang = "vi"; s.userName = "Thanh"; s.keepAudioDays = 7; s.wifiOnly = false
         s.convGapMin = 1; s.latencyMode = 0; s.lastError = ""
     }
@@ -199,7 +199,7 @@ class DeviceTest {
     }
 
     private fun mockMode(q: String) {
-        okhttp3.OkHttpClient().newCall(okhttp3.Request.Builder().url("http://10.0.2.2:8765/mode?$q").build()).execute().close()
+        okhttp3.OkHttpClient().newCall(okhttp3.Request.Builder().url("http://10.0.2.2:8766/mode?$q").build()).execute().close()
     }
 
     /** processNow trả null khi một lượt khác (WorkManager / lúc mở app) đang chạy: chờ tới lượt. */
@@ -334,6 +334,163 @@ class DeviceTest {
         assertTrue(msgs.last().text, msgs.last().text.contains("[mock-chat]"))
         assertEquals(null, vn.nghenho.util.ChatState.unanswered(msgs))
         dao.clearChat()
+    }
+
+    // ───────── Bộ nhớ dài hạn (2.1.0) ─────────
+
+    /** Schema Room v1 (Flowme ≤ 2.0.0), chép nguyên văn từ AppDb_Impl trước khi nâng cấp. */
+    private val V1_SCHEMA = listOf(
+        "CREATE TABLE IF NOT EXISTS `conversations` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `startedAt` INTEGER NOT NULL, `endedAt` INTEGER NOT NULL, `status` INTEGER NOT NULL, `title` TEXT NOT NULL, `emoji` TEXT NOT NULL, `category` TEXT NOT NULL, `overview` TEXT NOT NULL, `keyPoints` TEXT NOT NULL, `mindmap` TEXT NOT NULL, `trivial` INTEGER NOT NULL, `error` TEXT, `attempts` INTEGER NOT NULL, `notionUrl` TEXT, `processedAt` INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS `index_conversations_startedAt` ON `conversations` (`startedAt`)",
+        "CREATE INDEX IF NOT EXISTS `index_conversations_status` ON `conversations` (`status`)",
+        "CREATE TABLE IF NOT EXISTS `chunks` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `conversationId` INTEGER NOT NULL, `path` TEXT NOT NULL, `startedAt` INTEGER NOT NULL, `durationMs` INTEGER NOT NULL, `speechMs` INTEGER NOT NULL, `status` INTEGER NOT NULL, `attempts` INTEGER NOT NULL, `error` TEXT, `provider` TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS `index_chunks_conversationId` ON `chunks` (`conversationId`)",
+        "CREATE INDEX IF NOT EXISTS `index_chunks_status` ON `chunks` (`status`)",
+        "CREATE TABLE IF NOT EXISTS `segments` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `conversationId` INTEGER NOT NULL, `chunkId` INTEGER NOT NULL, `startAt` INTEGER NOT NULL, `endAt` INTEGER NOT NULL, `speaker` TEXT NOT NULL, `text` TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS `index_segments_conversationId` ON `segments` (`conversationId`)",
+        "CREATE INDEX IF NOT EXISTS `index_segments_chunkId` ON `segments` (`chunkId`)",
+        "CREATE INDEX IF NOT EXISTS `index_segments_startAt` ON `segments` (`startAt`)",
+        "CREATE TABLE IF NOT EXISTS `action_items` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `conversationId` INTEGER NOT NULL, `text` TEXT NOT NULL, `owner` TEXT NOT NULL, `due` TEXT NOT NULL, `done` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS `index_action_items_conversationId` ON `action_items` (`conversationId`)",
+        "CREATE TABLE IF NOT EXISTS `events` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `conversationId` INTEGER NOT NULL, `title` TEXT NOT NULL, `startAt` INTEGER NOT NULL, `endAt` INTEGER NOT NULL, `location` TEXT NOT NULL, `notes` TEXT NOT NULL, `state` INTEGER NOT NULL, `calendarEventId` INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS `index_events_conversationId` ON `events` (`conversationId`)",
+        "CREATE INDEX IF NOT EXISTS `index_events_startAt` ON `events` (`startAt`)",
+        "CREATE TABLE IF NOT EXISTS `chat` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `role` TEXT NOT NULL, `text` TEXT NOT NULL, `createdAt` INTEGER NOT NULL)",
+    )
+
+    /** Cài đè 2.1.0 lên bản cũ: DB v1 lên v2 giữ nguyên hội thoại + lịch sử hỏi đáp, có thêm bảng bộ nhớ. */
+    @Test
+    fun migrationFromV1KeepsData() {
+        val name = "migrate-test.db"
+        ctx.deleteDatabase(name)
+        val f = ctx.getDatabasePath(name).also { it.parentFile?.mkdirs() }
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(f, null).use { db ->
+            V1_SCHEMA.forEach { db.execSQL(it) }
+            db.execSQL(
+                "INSERT INTO conversations (startedAt, endedAt, status, title, emoji, category, overview, keyPoints, mindmap, trivial, error, attempts, notionUrl, processedAt) " +
+                    "VALUES (1000, 2000, 2, 'Cuộc cũ v1', '💬', 'Khác', 'Tóm tắt cũ', '[]', '', 0, NULL, 0, NULL, 2000)"
+            )
+            db.execSQL("INSERT INTO chat (role, text, createdAt) VALUES ('user', 'câu hỏi cũ', 1000)")
+            db.version = 1
+        }
+        val adb = vn.nghenho.data.AppDb.create(ctx, name)
+        try {
+            val d = adb.dao()
+            val convs = d.allConvs()
+            assertEquals(listOf("Cuộc cũ v1"), convs.map { it.title })
+            assertEquals("câu hỏi cũ", d.lastChat(1).single().text)
+            val id = d.insertMemory(vn.nghenho.data.MemoryItem(kind = "fact", subject = "Bạn", text = "thử", firstSeen = 1, lastSeen = 1))
+            d.insertMemorySource(vn.nghenho.data.MemorySource(id, convs[0].id, 1))
+            assertEquals(1, d.sourcesOfMemory(id).size)
+            assertEquals(2, adb.openHelper.readableDatabase.version)
+        } finally {
+            adb.close()
+            ctx.deleteDatabase(name)
+        }
+    }
+
+    private fun processMockConversation(): Long {
+        val dao = App.dao
+        val start = System.currentTimeMillis() - 20_000
+        val f = File(AudioFiles.dir(ctx), "c_$start.aac")
+        writeTone(f, 3)
+        val convId = dao.insertConv(Conversation(startedAt = start, endedAt = start + 3_000, status = ConvStatus.CLOSED))
+        dao.insertChunk(Chunk(conversationId = convId, path = f.absolutePath, startedAt = start, durationMs = 3_000, speechMs = 2_500))
+        processNowWhenFree(userInitiated = true)
+        val deadline = System.currentTimeMillis() + 60_000
+        while (System.currentTimeMillis() < deadline && dao.conv(convId)?.status != ConvStatus.DONE) Thread.sleep(300)
+        assertEquals(ConvStatus.DONE, dao.conv(convId)?.status)
+        return convId
+    }
+
+    /** Học từ hội thoại → cuộc sau cập nhật đúng mục cũ (không trùng) → không lưu mật khẩu → xoá hội thoại vẫn còn trí nhớ. */
+    @Test
+    fun longTermMemoryLearnsUpdatesAndOutlivesConversations() {
+        configureMock()
+        mockMode("reset=1")
+        val dao = App.dao
+        App.settings.memoryEnabled = true
+        dao.clearAllMemories()
+        var c1 = 0L
+        var c2 = 0L
+        try {
+            c1 = processMockConversation()
+            val after1 = dao.allMemories()
+            val minh1 = after1.single { it.kind == "person" && it.subject == "anh Minh" }
+            assertTrue(after1.any { it.kind == "goal" && it.key == "bao-cao-ngan-sach-q4" })
+            assertTrue("không được lưu mật khẩu: $after1", after1.none { it.text.contains("Mật khẩu") })
+            assertTrue(dao.sourcesOfMemory(minh1.id).any { it.conversationId == c1 })
+
+            c2 = processMockConversation() // hồ sơ đã có "#id [person] anh Minh" => AI trả "update" đúng id
+            val after2 = dao.allMemories()
+            val minh2 = after2.single { it.kind == "person" && it.subject == "anh Minh" }
+            assertEquals(minh1.id, minh2.id)
+            assertTrue(minh2.text, minh2.text.contains("trưởng phòng tài chính"))
+            assertTrue(minh2.mentions >= 2)
+            assertEquals(1, after2.count { it.key == "bao-cao-ngan-sach-q4" })
+            assertTrue(dao.sourcesOfMemory(minh2.id).map { it.conversationId }.containsAll(listOf(c1, c2)))
+            assertTrue(ProcLog.recent(80).any { it.contains("Bộ nhớ dài hạn") && it.contains("nhạy cảm") })
+
+            val deleted = c1
+            Pipeline.deleteConversation(deleted, keepOpenActions = false)
+            c1 = 0
+            assertTrue("trí nhớ phải còn sau khi xoá hội thoại", dao.memory(minh2.id) != null)
+            assertTrue(dao.sourcesOfMemory(minh2.id).none { it.conversationId == deleted })
+            assertTrue(dao.sourcesOfMemory(minh2.id).any { it.conversationId == c2 })
+        } finally {
+            listOf(c1, c2).filter { it > 0 }.forEach { Pipeline.deleteConversation(it, keepOpenActions = false) }
+            dao.clearAllMemories()
+        }
+    }
+
+    /** Hỏi AI luôn kèm hồ sơ trí nhớ dài hạn; tắt ghi nhớ thì không gửi. */
+    @Test
+    fun chatUsesLongTermMemoryProfile() {
+        configureMock()
+        App.settings.memoryEnabled = true
+        App.dao.clearAllMemories()
+        try {
+            assertTrue(runBlocking { vn.nghenho.work.LongMemory.add("person", "chị Lan", "Chị Lan là kế toán trưởng.") })
+            assertFalse("thông tin nhạy cảm bị từ chối", runBlocking { vn.nghenho.work.LongMemory.add("fact", "Bạn", "Mã PIN thẻ là 1234") })
+            val ans = runBlocking { Memory.answer("Chị Lan là ai?") }
+            assertTrue(ans, ans.contains("memory_ok=True"))
+            App.settings.memoryEnabled = false
+            val off = runBlocking { Memory.answer("Chị Lan là ai?") }
+            assertTrue(off, off.contains("memory_ok=False"))
+        } finally {
+            App.settings.memoryEnabled = true
+            App.dao.clearAllMemories()
+        }
+    }
+
+    /** "Học lại từ hội thoại cũ": đọc tóm tắt các cuộc trước khi có bộ nhớ, ghi nhận nguồn, không học lặp. */
+    @Test
+    fun backfillLearnsFromOldConversations() {
+        configureMock()
+        val dao = App.dao
+        val s = App.settings
+        s.memoryEnabled = true
+        dao.clearAllMemories()
+        val old = dao.insertConv(
+            Conversation(
+                startedAt = 5_000, endedAt = 9_000, status = ConvStatus.DONE, title = "Kế hoạch khai trương", overview = "Bàn kế hoạch khai trương khách sạn.",
+                processedAt = 9_000,
+            )
+        )
+        s.memorySince = System.currentTimeMillis()
+        s.memoryBackfillUpto = 0
+        try {
+            val r = runBlocking { vn.nghenho.work.LongMemory.backfill() }
+            assertEquals(null, r.error)
+            assertTrue("$r", r.conversations >= 1 && r.added >= 1)
+            val m = dao.allMemories().single { it.key == "khai-truong-khach-san" }
+            assertTrue(dao.sourcesOfMemory(m.id).isNotEmpty())
+            assertTrue(s.memoryBackfillUpto >= old)
+            assertEquals(0, runBlocking { vn.nghenho.work.LongMemory.backfill() }.conversations) // không học lặp
+        } finally {
+            Pipeline.deleteConversation(old, keepOpenActions = false)
+            dao.clearAllMemories()
+        }
     }
 
     /** Dữ liệu mẫu để xem thẻ "Dọn trí nhớ" trên màn hình chính (chạy tay). */

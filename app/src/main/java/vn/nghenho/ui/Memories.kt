@@ -95,6 +95,9 @@ import java.io.File
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Spacer
@@ -158,6 +161,7 @@ fun MemoriesList(selected: Long, onSelect: (Long) -> Unit) {
         picked = if (c.id in picked) picked - c.id else picked + c.id
     }
     BackHandler(enabled = selectMode) { exitSelect() }
+    val view by MemoryNav.view.collectAsStateWithLifecycle()
     Column(Modifier.fillMaxSize()) {
         if (selectMode) {
             val all = remember(filtered) { filtered.filter { it.status != ConvStatus.ACTIVE }.mapTo(LinkedHashSet()) { it.id } }
@@ -171,13 +175,34 @@ fun MemoriesList(selected: Long, onSelect: (Long) -> Unit) {
                 }
             }
         } else {
-            ScreenHeader("Trí nhớ", "${convs.count { !it.trivial && it.status == ConvStatus.DONE }} cuộc hội thoại đã tóm tắt") {
-                if (convs.isNotEmpty()) {
+            ScreenHeader(
+                "Trí nhớ",
+                when (view) {
+                    MemoryNav.PROFILE -> "Điều Flowme ghi nhớ lâu dài về bạn"
+                    MemoryNav.GOALS -> "Mục tiêu và dự án bạn đang theo đuổi"
+                    else -> "${convs.count { !it.trivial && it.status == ConvStatus.DONE }} cuộc hội thoại đã tóm tắt"
+                },
+            ) {
+                if (view == MemoryNav.CONVERSATIONS && convs.isNotEmpty()) {
                     TextButton(onClick = { selectMode = true }) { Text("Chọn") }
                     TextButton(onClick = { showOld = true }) { Text("Dọn dẹp") }
                 }
             }
+            // Hội thoại | Hồ sơ (bộ nhớ dài hạn) | Mục tiêu
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+                listOf("Hội thoại", "Hồ sơ", "Mục tiêu").forEachIndexed { i, label ->
+                    SegmentedButton(
+                        selected = view == i, onClick = { MemoryNav.view.value = i },
+                        shape = SegmentedButtonDefaults.itemShape(i, 3),
+                    ) { Text(label, maxLines = 1) }
+                }
+            }
         }
+        if (view == MemoryNav.PROFILE) {
+            ProfileView(onOpenConv = onSelect)
+        } else if (view == MemoryNav.GOALS) {
+            GoalsView(onOpenConv = onSelect)
+        } else {
         OutlinedTextField(
             value = query, onValueChange = { query = it },
             placeholder = { Text("Tìm trong tóm tắt và bản ghi…") },
@@ -223,6 +248,7 @@ fun MemoriesList(selected: Long, onSelect: (Long) -> Unit) {
                     }
                 }
             }
+        }
         }
     }
 

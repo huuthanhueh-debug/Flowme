@@ -115,7 +115,11 @@ fun AppRoot() {
     val body: @Composable (Modifier) -> Unit = { m ->
         Box(m) {
             when (tab) {
-                AppTab.HOME -> HomeScreen(onOpenConv = openConv, onOpenSettings = { tab = AppTab.SETTINGS })
+                AppTab.HOME -> HomeScreen(
+                    onOpenConv = openConv,
+                    onOpenSettings = { tab = AppTab.SETTINGS },
+                    onOpenMemory = { v -> MemoryNav.view.value = v; convId = 0L; tab = AppTab.MEMORIES },
+                )
                 AppTab.MEMORIES -> MemoriesPane(wide = wide, selected = convId, onSelect = { convId = it }, onClose = { convId = 0L })
                 AppTab.TASKS -> TasksScreen(onOpenConv = openConv)
                 AppTab.CHAT -> ChatScreen()

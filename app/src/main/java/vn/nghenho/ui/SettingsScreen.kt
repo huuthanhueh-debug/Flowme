@@ -71,6 +71,7 @@ fun SettingsScreen() {
     var testing by remember { mutableStateOf(false) }
     var notionResult by remember { mutableStateOf<String?>(null) }
     var confirmWipe by remember { mutableStateOf(false) }
+    var confirmMemWipe by remember { mutableStateOf(false) }
     var sttResult by remember { mutableStateOf<String?>(null) }
     var sttTesting by remember { mutableStateOf(false) }
     var showOld by remember { mutableStateOf(false) }
@@ -243,6 +244,18 @@ fun SettingsScreen() {
             Text("🧹 Xoá hội thoại cũ…")
         }
 
+        SectionTitle("Bộ nhớ dài hạn")
+        SwitchRow(
+            "Ghi nhớ dài hạn (kiểu Meta Muse)",
+            "Sau mỗi cuộc hội thoại, AI rút ra điều đáng nhớ về bạn, người quen, ngày quan trọng và mục tiêu; Flowme dùng chúng khi tóm tắt và Hỏi AI, kể cả khi cuộc hội thoại gốc đã bị xoá. Chỉ lưu trên máy; không lưu mật khẩu, số thẻ, số tài khoản.",
+            s.memoryEnabled,
+        ) { s.memoryEnabled = it }
+        OutlinedButton(
+            onClick = { confirmMemWipe = true },
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        ) { Text("Xoá toàn bộ hồ sơ trí nhớ") }
+
         SectionTitle("5 · Tích hợp")
         TextSetting("Tên của bạn (giúp AI nhận ra bạn)", s.userName) { s.userName = it }
         if (!hasCal) {
@@ -347,6 +360,24 @@ fun SettingsScreen() {
     }
 
     if (showOld) OldConversationsDialog(onDismiss = { showOld = false })
+
+    if (confirmMemWipe) {
+        AlertDialog(
+            onDismissRequest = { confirmMemWipe = false },
+            title = { Text("Xoá toàn bộ hồ sơ trí nhớ?") },
+            text = { Text("Flowme sẽ quên mọi điều đã ghi nhớ về bạn, người quen, ngày quan trọng và mục tiêu. Các cuộc hội thoại vẫn được giữ. Không hoàn tác được.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmMemWipe = false
+                    scope.launch {
+                        withContext(Dispatchers.IO) { vn.nghenho.work.LongMemory.clearAll() }
+                        toast(ctx, "Đã xoá hồ sơ trí nhớ")
+                    }
+                }) { Text("Xoá hồ sơ", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmMemWipe = false }) { Text("Huỷ") } },
+        )
+    }
 
     if (confirmWipe) {
         AlertDialog(

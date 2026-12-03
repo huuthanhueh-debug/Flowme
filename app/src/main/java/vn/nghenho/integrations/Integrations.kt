@@ -343,10 +343,28 @@ object Export {
             md.append(markdown(c, segs, actions, events)).append("\n---\n\n")
             arr += json(c, segs, actions, events)
         }
+        // Bộ nhớ dài hạn: thêm vào Markdown + một file JSON riêng (giữ nguyên định dạng file hội thoại cũ)
+        val memories = dao.allMemories().sortedWith(compareBy({ it.kind }, { it.subject }, { it.id }))
+        if (memories.isNotEmpty()) {
+            md.append("## Hồ sơ trí nhớ dài hạn\n\n")
+            memories.forEach { m ->
+                val state = when (m.status) { 1 -> " (đã xong)"; 2 -> " (đã cũ)"; else -> "" }
+                md.append("- [${m.kind}] ${m.subject.ifBlank { "Bạn" }}: ${m.text}$state\n")
+            }
+            md.append("\n")
+        }
+        val memJson = JsonArray(memories.map { m ->
+            buildJsonObject {
+                put("id", m.id); put("kind", m.kind); put("subject", m.subject); put("text", m.text); put("key", m.key)
+                put("importance", m.importance); put("status", m.status); put("pinned", m.pinned); put("mentions", m.mentions)
+                put("firstSeen", m.firstSeen); put("lastSeen", m.lastSeen)
+            }
+        })
         val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-        saveToDownloads(ctx, "nghenho_$stamp.md", "text/markdown", md.toString().toByteArray())
-        saveToDownloads(ctx, "nghenho_$stamp.json", "application/json", JsonArray(arr).toString().toByteArray())
-        return "Download/Flowme/flowme_$stamp (.md + .json) – ${convs.size} cuộc hội thoại"
+        saveToDownloads(ctx, "flowme_$stamp.md", "text/markdown", md.toString().toByteArray())
+        saveToDownloads(ctx, "flowme_$stamp.json", "application/json", JsonArray(arr).toString().toByteArray())
+        if (memories.isNotEmpty()) saveToDownloads(ctx, "flowme_memory_$stamp.json", "application/json", memJson.toString().toByteArray())
+        return "Download/Flowme/flowme_$stamp (.md + .json) – ${convs.size} cuộc hội thoại, ${memories.size} điều đã nhớ"
     }
 
     private fun saveToDownloads(ctx: Context, name: String, mime: String, bytes: ByteArray) {

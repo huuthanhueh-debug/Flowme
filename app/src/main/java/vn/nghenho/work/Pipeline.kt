@@ -330,9 +330,10 @@ object Pipeline {
             // Nhà cung cấp chép lời không tách người nói (Groq/Whisper…) => đánh số từng câu để AI gán người nói
             val needLabels = segs.size in 1..400 && segs.all { it.speaker.isBlank() }
             val transcript = if (needLabels) Fmt.numberedTranscript(segs) else Fmt.transcript(segs, maxChars = 400_000)
+            val profile = LongMemory.profileOrNull(now) // bộ nhớ dài hạn: giúp AI nhận ra người quen, mục tiêu đang theo đuổi
             val raw = Llm.complete(
                 Prompts.summarySystem(s.summaryLang),
-                Prompts.summaryUser(conv.startedAt, conv.endedAt, transcript, s.userName, numberedLines = if (needLabels) segs.size else 0),
+                Prompts.summaryUser(conv.startedAt, conv.endedAt, transcript, s.userName, numberedLines = if (needLabels) segs.size else 0, profile = profile),
                 Prompts.SUMMARY_SCHEMA,
             )
             val ins = Parse.insight(raw)
@@ -370,6 +371,11 @@ object Pipeline {
                 ProcLog.add("⚠ AI trả ${labels.size}/${segs.size} nhãn người nói – giữ bản ghi không tên (bấm “Tóm tắt lại” để thử lại)")
             }
             ProcLog.add("✓ Tóm tắt: ${updated.emoji} ${updated.title}" + if (needLabels && labels.size == segs.size) " (AI đã tách người nói)" else "")
+            if (profile != null && ins.meaningful) {
+                // Lỗi ở bộ nhớ dài hạn không được làm hỏng bản tóm tắt đã lưu
+                runCatching { LongMemory.learn(conv.id, ins.memoryOps, now) }
+                    .onFailure { ProcLog.add("⚠ Bộ nhớ dài hạn: ${it.message ?: it.javaClass.simpleName}") }
+            }
             val saved = events.mapIndexed { i, e -> e.copy(id = ids.getOrElse(i) { 0L }) }.filter { it.id > 0 }
             runCatching { Integrations.afterSummary(ctx, updated, saved) }.onFailure { Log.w("NgheNho", "integrations", it) }
             Outcome.OK

@@ -52,7 +52,8 @@ object Memory {
         val history = dao.lastChat(7).drop(1).reversed()
         val pendingN = dao.pendingCount()
         val note = if (pendingN > 0) "LƯU Ý: còn $pendingN đoạn âm thanh chưa chép lời xong nên CHƯA có trong KÝ ỨC – nếu người dùng hỏi về điều vừa nói, hãy nói rõ là đang chờ chép lời." else ""
-        val user = Prompts.chatUser(question, now, memory, dao.openActions(20), dao.upcomingEvents(now, 10), history, note)
+        val profile = vn.nghenho.work.LongMemory.profileFor(question, now)
+        val user = Prompts.chatUser(question, now, memory, dao.openActions(20), dao.upcomingEvents(now, 10), history, note, profile)
         Llm.complete(Prompts.chatSystem(), user, null, 8_000).trim()
     }
 }

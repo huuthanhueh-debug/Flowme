@@ -1,5 +1,7 @@
 package vn.nghenho.ai
 
+import vn.nghenho.util.MemoryOp
+
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -32,6 +34,8 @@ data class Insight(
     val meaningful: Boolean,
     /** Người nói cho từng dòng (khi nhà cung cấp chép lời không tự tách) */
     val speakerLabels: List<String> = emptyList(),
+    /** Đề xuất cập nhật bộ nhớ dài hạn (2.1.0) */
+    val memoryOps: List<MemoryOp> = emptyList(),
 )
 
 /** Đọc phản hồi của các nhà cung cấp (thuần Kotlin, có unit test). */
@@ -229,8 +233,22 @@ object Parse {
             o.str("title"), o.str("emoji"), o.str("category"), o.str("overview"),
             strList("key_points"), actions, events, o["mindmap"] as? JsonObject, meaningful,
             (o["speaker_labels"] as? JsonArray).orEmpty().map { (it as? JsonPrimitive)?.contentOrNull?.trim().orEmpty() },
+            memoryOps(o),
         )
     }
+
+    /** "memory_updates" trong phản hồi tóm tắt / học lại. Thiếu hoặc sai dạng => danh sách rỗng. */
+    fun memoryOps(o: JsonObject?): List<MemoryOp> = (o?.get("memory_updates") as? JsonArray).orEmpty().mapNotNull { e ->
+        val m = e as? JsonObject ?: return@mapNotNull null
+        fun long(k: String) = (m[k] as? JsonPrimitive)?.contentOrNull?.trim()?.removePrefix("#")?.toDoubleOrNull()?.toLong() ?: 0L
+        MemoryOp(
+            op = m.str("op"), id = long("id"), kind = m.str("kind"), subject = m.str("subject"), text = m.str("text"),
+            key = m.str("key"), importance = long("importance").toInt().takeIf { it > 0 } ?: 2, conv = long("conv"),
+        ).takeIf { it.op.isNotBlank() }
+    }
+
+    fun memoryOps(rawText: String): List<MemoryOp> =
+        memoryOps(runCatching { JSON.parseToJsonElement(extractJson(rawText)) as? JsonObject }.getOrNull())
 
     /** Thời gian chờ khi bị giới hạn tốc độ: header Retry-After (giây) hoặc Gemini "retryDelay": "37s" / "retry in 37.5s". */
     fun retryAfterMs(header: String?, body: String): Long? {
@@ -280,7 +298,7 @@ object Prompts {
     val SUMMARY_SCHEMA: JsonObject = Parse.JSON.parseToJsonElement(
         """
         {"type":"object","additionalProperties":false,
-         "required":["title","emoji","category","overview","key_points","action_items","events","mindmap","is_meaningful","speaker_labels"],
+         "required":["title","emoji","category","overview","key_points","action_items","events","mindmap","is_meaningful","speaker_labels","memory_updates"],
          "properties":{
           "title":{"type":"string"},
           "emoji":{"type":"string"},
@@ -297,10 +315,30 @@ object Prompts {
                 "label":{"type":"string"},
                 "children":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["label"],"properties":{"label":{"type":"string"}}}}}}}}},
           "is_meaningful":{"type":"boolean"},
-          "speaker_labels":{"type":"array","items":{"type":"string"}}
+          "speaker_labels":{"type":"array","items":{"type":"string"}},
+          "memory_updates":__MEM__
          }}
-        """.trimIndent().replace("__CATS__", CATEGORIES.joinToString(",") { "\"$it\"" })
+        """.trimIndent().replace("__CATS__", CATEGORIES.joinToString(",") { "\"$it\"" }).replace("__MEM__", memoryArraySchema(withConv = false))
     ) as JsonObject
+
+    private fun memoryArraySchema(withConv: Boolean): String {
+        val req = listOf("op", "id", "kind", "subject", "text", "key", "importance") + if (withConv) listOf("conv") else emptyList()
+        return """{"type":"array","items":{"type":"object","additionalProperties":false,
+          "required":[${req.joinToString(",") { "\"$it\"" }}],
+          "properties":{"op":{"type":"string","enum":["add","update","complete","retire"]},"id":{"type":"integer"},
+            "kind":{"type":"string","enum":["fact","person","date","goal"]},"subject":{"type":"string"},"text":{"type":"string"},
+            "key":{"type":"string"},"importance":{"type":"integer"}${if (withConv) ""","conv":{"type":"integer"}""" else ""}}}}"""
+    }
+
+    /** Schema cho "Học lại từ hội thoại cũ" (mỗi thay đổi ghi rõ cuộc hội thoại nguồn). */
+    val MEMORY_SCHEMA: JsonObject = Parse.JSON.parseToJsonElement(
+        """{"type":"object","additionalProperties":false,"required":["memory_updates"],"properties":{"memory_updates":${memoryArraySchema(withConv = true)}}}"""
+    ) as JsonObject
+
+    /** Hướng dẫn chung về bộ nhớ dài hạn (dùng cho tóm tắt và học lại). */
+    private const val MEMORY_RULES = """- "memory_updates": cập nhật HỒ SƠ TRÍ NHỚ DÀI HẠN của người dùng (danh sách hiện có được gửi kèm, mỗi dòng "#id [loại] chủ thể: nội dung"). CHỈ ghi điều còn hữu ích sau nhiều tuần/tháng: về người dùng (sở thích, thói quen, sức khoẻ, công việc, gia đình, quyết định quan trọng), về người quen (là ai, vai trò, quan hệ, điều họ thích hay cần), ngày quan trọng (sinh nhật, kỷ niệm, hạn chót lớn), mục tiêu/dự án dài hạn và tiến độ. KHÔNG ghi việc vặt một lần, lịch hẹn cụ thể (đã có "events"), tin đồn, mật khẩu, mã OTP, số thẻ, số tài khoản, số giấy tờ.
+  Mỗi mục {"op","id","kind","subject","text","key","importance"}: op = "add" (điều mới, id = 0) | "update" (bổ sung/sửa điều #id đã có; text là nội dung mới đầy đủ) | "complete" (mục tiêu #id đã xong) | "retire" (điều #id không còn đúng); kind = "fact" (về người dùng) | "person" (về một người khác) | "date" (ngày quan trọng) | "goal" (mục tiêu/dự án); subject = "Bạn" hoặc tên người/dự án; text = một câu ngắn, tự đủ nghĩa (kèm mốc thời gian nếu cần); key = khoá ngắn không dấu dạng "anh-minh-vai-tro"; importance 1–3 (3 = rất quan trọng).
+  Tối đa 8 mục. Điều đã có trong hồ sơ thì dùng "update" với đúng #id thay vì thêm trùng. Không có gì đáng nhớ thì []."""
 
     fun summarySystem(lang: String): String {
         val outLang = when (lang) {
@@ -323,14 +361,43 @@ Trả về DUY NHẤT một đối tượng JSON (không markdown, không giải
 - "mindmap": sơ đồ tư duy {"label": chủ đề trung tâm, "children": [3–7 nhánh {"label", "children": [0–5 ý {"label"}]}]}.
 - "is_meaningful": false nếu bản ghi chỉ là tạp âm, tiếng TV/nhạc, câu rời rạc vô nghĩa hoặc quá ít nội dung; ngược lại true.
 - "speaker_labels": CHỈ khi bản chép lời có các dòng đánh số #1, #2… và chưa có tên người nói: dựa vào nội dung (xưng hô, hỏi–đáp, đổi lượt lời) gán người nói cho TỪNG dòng theo đúng thứ tự – "Bạn" (người dùng), "Người A", "Người B"… hoặc tên riêng nếu biết; mảng phải có đúng bằng số dòng. Nếu không có dòng đánh số thì trả [].
+$MEMORY_RULES
+  Khi hồ sơ cho biết tên/vai trò của người trong cuộc trò chuyện, dùng thông tin đó để tóm tắt chính xác hơn.
 
 Viết bằng $outLang (giữ nguyên tên riêng và thuật ngữ tiếng Anh). Nhãn "Bạn" trong bản ghi là người dùng.
 """.trim()
     }
 
+    /** "Học lại từ hội thoại cũ": đọc tóm tắt nhiều cuộc hội thoại để dựng bộ nhớ dài hạn. */
+    fun backfillSystem(lang: String): String = """
+Bạn là Flowme – trợ lý trí nhớ cá nhân. HỌC LẠI: bạn nhận tóm tắt của nhiều cuộc hội thoại CŨ (mỗi cuộc có mã [#id]) cùng HỒ SƠ TRÍ NHỚ hiện có, và rút ra những điều đáng ghi nhớ lâu dài.
+Trả về DUY NHẤT một đối tượng JSON {"memory_updates": [...]}.
+$MEMORY_RULES
+  Ở chế độ học lại, mỗi mục có thêm "conv" = mã [#id] của cuộc hội thoại chứa thông tin đó; tối đa 12 mục cho cả lượt.
+Viết bằng ${if (lang == "en") "English" else "tiếng Việt"}.
+""".trim()
+
+    fun backfillUser(convs: List<Conversation>, profile: String): String = buildString {
+        appendLine("HỒ SƠ TRÍ NHỚ DÀI HẠN HIỆN CÓ:")
+        appendLine(profile.ifBlank { "(chưa có gì)" })
+        appendLine()
+        appendLine("CÁC CUỘC HỘI THOẠI CŨ:")
+        convs.forEach { c ->
+            append("[#${c.id}] ${Fmt.dateTimeFull(c.startedAt)} – ${c.emoji} ${c.title}")
+            if (c.category.isNotBlank()) append(" (${c.category})")
+            appendLine()
+            if (c.overview.isNotBlank()) appendLine("Tóm tắt: ${c.overview.take(1200)}")
+            val kp = keyPoints(c.keyPoints)
+            if (kp.isNotEmpty()) appendLine("Ý chính: " + kp.joinToString("; ").take(1200))
+            appendLine()
+        }
+    }
+
     fun summaryUser(
         startedAt: Long, endedAt: Long, transcript: String, userName: String,
         zone: ZoneId = ZoneId.systemDefault(), numberedLines: Int = 0,
+        /** Hồ sơ trí nhớ dài hạn hiện có; null = người dùng đã tắt ghi nhớ dài hạn. */
+        profile: String? = "",
     ): String {
         val z = Fmt.zdt(startedAt, zone)
         val offset = z.offset.id.let { if (it == "Z") "+00:00" else it }
@@ -342,6 +409,13 @@ Viết bằng $outLang (giữ nguyên tên riêng và thuật ngữ tiếng Anh)
                 appendLine("Bản chép lời có $numberedLines dòng đánh số #1…#$numberedLines và CHƯA tách người nói – hãy điền speaker_labels đúng $numberedLines phần tử.")
             }
             appendLine()
+            if (profile == null) {
+                appendLine("Ghi nhớ dài hạn đang TẮT: trả memory_updates = [].")
+            } else {
+                appendLine("HỒ SƠ TRÍ NHỚ DÀI HẠN HIỆN CÓ:")
+                appendLine(profile.ifBlank { "(chưa có gì)" })
+            }
+            appendLine()
             appendLine("BẢN CHÉP LỜI:")
             append(transcript)
         }
@@ -350,7 +424,8 @@ Viết bằng $outLang (giữ nguyên tên riêng và thuật ngữ tiếng Anh)
     fun chatSystem(): String = """
 Bạn là Flowme – trợ lý trí nhớ cá nhân của người dùng. Bạn được xem KÝ ỨC: tóm tắt và trích đoạn các cuộc hội thoại mà điện thoại của người dùng đã ghi lại.
 - Trả lời bằng đúng ngôn ngữ của câu hỏi (tiếng Việt hoặc English), ngắn gọn, đi thẳng vào ý; dùng gạch đầu dòng khi liệt kê.
-- Chỉ dựa trên KÝ ỨC được cung cấp. Nếu không có thông tin, nói rõ là không thấy trong các bản ghi.
+- Chỉ dựa trên KÝ ỨC và HỒ SƠ TRÍ NHỚ DÀI HẠN được cung cấp. Nếu không có thông tin, nói rõ là không thấy trong các bản ghi.
+- HỒ SƠ TRÍ NHỚ DÀI HẠN là điều Flowme đã ghi nhớ về người dùng qua nhiều ngày, tuần, tháng (vẫn đúng kể cả khi cuộc hội thoại gốc đã bị xoá); khi dùng, ghi "(theo hồ sơ)". Mục [đã xong] là mục tiêu đã hoàn thành.
 - Khi dẫn chứng, ghi kèm thời điểm dạng [dd/MM HH:mm].
 - "Bạn" trong bản ghi chính là người dùng.
 """.trim()
@@ -358,9 +433,14 @@ Bạn là Flowme – trợ lý trí nhớ cá nhân của người dùng. Bạn 
     fun chatUser(
         question: String, now: Long, memory: String, open: List<ActionItem>, upcoming: List<CalEvent>, history: List<ChatMsg>,
         pendingNote: String = "",
+        profile: String = "",
     ): String = buildString {
         appendLine("Bây giờ là: ${Fmt.dateTimeFull(now)}")
         if (pendingNote.isNotBlank()) appendLine(pendingNote)
+        if (profile.isNotBlank()) {
+            appendLine(); appendLine("HỒ SƠ TRÍ NHỚ DÀI HẠN:")
+            appendLine(profile)
+        }
         if (open.isNotEmpty()) {
             appendLine(); appendLine("VIỆC CHƯA XONG:")
             open.forEach { a ->

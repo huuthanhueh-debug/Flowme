@@ -79,6 +79,12 @@ Dán key vào ô tương ứng rồi bấm **Kiểm tra kết nối AI**.
   - Trong **Trí nhớ**, bấm **Chọn** (hoặc nhấn giữ một cuộc) để chọn nhiều cuộc, chọn cả ngày, hoặc **Chọn hết**, rồi bấm 🗑.
   - Nút **🧹 Dọn** xoá nhanh mọi cuộc trước hôm nay, cũ hơn 7 ngày hoặc cũ hơn 30 ngày. Hộp thoại hiện trước số cuộc sẽ bị xoá.
   - Khi xoá, **việc chưa xong vẫn được giữ** trong tab Việc. Lịch đã thêm vào Lịch Google không bị ảnh hưởng.
+- **Bộ nhớ dài hạn** (bản 2.1.0, kiểu "Active Memory" của Meta Muse):
+  - Sau mỗi cuộc hội thoại, AI rút ra điều đáng nhớ lâu dài về **bạn**, **người quen**, **ngày quan trọng** và **mục tiêu**, rồi gộp với điều đã biết: thêm mới, cập nhật, đánh dấu mục tiêu đã xong. Việc này đi chung lượt gọi AI tóm tắt, không tốn thêm lượt.
+  - Xem trong **Trí nhớ → Hồ sơ / Mục tiêu**: ghim, sửa, quên từng điều, xem cuộc hội thoại nguồn; mỗi mục tiêu có dòng thời gian các cuộc liên quan.
+  - Hỏi AI và tóm tắt luôn dùng hồ sơ này, nên Flowme vẫn nhớ kể cả khi cuộc hội thoại gốc đã bị xoá.
+  - Nút **Học lại** đọc tóm tắt các cuộc hội thoại cũ (khoảng 12 cuộc mỗi lượt gọi AI).
+  - Không bao giờ lưu mật khẩu, mã OTP, số thẻ, số tài khoản, số giấy tờ. Tắt hoặc xoá hồ sơ trong **Cài đặt → Bộ nhớ dài hạn**; **Xuất toàn bộ** có thêm tệp `flowme_memory_*.json`.
 - **Hỏi dọn mỗi sáng** (bản 1.2.0): sang ngày mới, nếu các cuộc hôm trước đã lưu lịch hẹn xong, màn hình chính hiện thẻ **🧹 Đã sang ngày mới – dọn trí nhớ?** với 3 nút **Xoá N cuộc / Giữ lại / Để sau**. Khoảng 8:00 sáng còn có thông báo với cùng các nút đó.
   - Cuộc nào còn lịch hẹn **chưa thêm vào Lịch** thì được giữ lại, không bị đưa vào danh sách xoá.
   - Tắt tính năng này trong **Cài đặt → 4 · Lưu trữ**.
@@ -102,6 +108,12 @@ Dán key vào ô tương ứng rồi bấm **Kiểm tra kết nối AI**.
 - **Claude và DeepSeek không chép lời được** (không nhận âm thanh). Hãy dùng thêm key **Gemini** (chép lời có tách người nói) hoặc **Groq** (miễn phí) cho mục *1 · Chép lời*, còn Claude/DeepSeek lo phần tóm tắt.
 
 ## 7. Đã kiểm thử những gì
+
+**Bản 2.1.0 – Bộ nhớ dài hạn (03/12/2026):**
+- DB Room v1 → v2 chỉ **thêm** 2 bảng (`memories`, `memory_sources`); cài đè lên 2.0.0 giữ nguyên hội thoại, việc, lịch, lịch sử hỏi đáp.
+- **37 unit test** (thêm 6: gộp trùng và cập nhật theo id, hoàn thành mục tiêu, mục đã ghim không bị bỏ, lọc thông tin nhạy cảm, xếp hạng hồ sơ, đọc `memory_updates`) và **16 test trên máy ảo** (thêm 4: nâng cấp DB v1 → v2 giữ dữ liệu; học, cập nhật đúng #id, không lưu mật khẩu, còn nhớ sau khi xoá hội thoại; Hỏi AI dùng hồ sơ; Học lại), tất cả đều đạt.
+- Trên máy ảo: cài đè bản 2.0.0 đã phát hành lên 2.1.0, app mở bình thường, Hồ sơ và Mục tiêu (kèm dòng thời gian) hiển thị đúng.
+- Sửa lỗi nhỏ: tệp xuất dữ liệu vẫn mang tên cũ `nghenho_*`, nay là `flowme_*`.
 
 **Bản 2.0.0 – Flowme (06/11/2026):** đổi tên, logo mới, giao diện chuẩn quốc tế, lưu dữ liệu chắc chắn khi thoát app.
 - **Logo:** nét sóng âm nhỏ dần rồi cuộn thành vòng (“flow” → “me”) trên nền gradient chàm–tím–xanh ngọc. Có đủ adaptive icon, icon theo chủ đề (Android 13+), icon thanh trạng thái và widget. File gốc ở `design/flowme-logo.svg`.
@@ -197,7 +209,7 @@ Dán key vào ô tương ứng rồi bấm **Kiểm tra kết nối AI**.
 ```bash
 bash build.sh                                   # unit test + APK release: dist/Flowme-<phiên bản>.apk (hiện là 2.0.0)
 bash build.sh assembleDebug assembleDebugAndroidTest   # bản debug + bộ test trên thiết bị
-# Test trên máy ảo (cần mock server: python -I mock_ai_server.py ở 127.0.0.1:8765):
+# Test trên máy ảo – mở máy chủ AI giả lập trước (cổng 8766):  python -I tools/mock_ai_server.py
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 adb shell am instrument -w vn.nghenho.test/androidx.test.runner.AndroidJUnitRunner

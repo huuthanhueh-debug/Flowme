@@ -34,6 +34,8 @@ import vn.nghenho.util.ChatState
 import vn.nghenho.util.Contrast
 import vn.nghenho.util.Tone
 import vn.nghenho.util.ToneRules
+import vn.nghenho.util.MemoryBook
+import vn.nghenho.util.MemoryOp
 import vn.nghenho.data.ChatMsg
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -443,6 +445,134 @@ class LogicTest {
         assertEquals(q1, ChatState.unanswered(listOf(q1)))
         assertEquals(null, ChatState.unanswered(listOf(q1, a1)))
         assertEquals(q2, ChatState.unanswered(listOf(q1, a1, q2)))
+    }
+
+    // ───────── Bộ nhớ dài hạn (2.1.0) ─────────
+
+    private fun mem(id: Long, kind: String, subject: String, text: String, key: String = "", status: Int = 0, pinned: Boolean = false, t: Long = 1_000L) =
+        vn.nghenho.data.MemoryItem(id = id, kind = kind, subject = subject, text = text, key = key, status = status, pinned = pinned, firstSeen = t, lastSeen = t, updatedAt = t)
+
+    @Test
+    fun memoryKeyNormalization() {
+        assertEquals("anh-minh-vai-tro", MemoryBook.normKey("Anh Minh – vai trò"))
+        assertEquals("duong-dai-hoc", MemoryBook.normKey("Đường đại học"))
+        assertEquals(MemoryBook.normKey("ANH MINH vai trò"), MemoryBook.normKey("anh minh  VAI TRO"))
+    }
+
+    @Test
+    fun memoryPlanAddsAndMergesDuplicates() {
+        val ops = listOf(
+            MemoryOp("add", kind = "person", subject = "anh Minh", text = "Anh Minh là trưởng phòng tài chính.", key = "anh-minh-vai-tro"),
+            // Cùng khoá (khác hoa thường / dấu) trong cùng lượt => gộp, không thêm trùng
+            MemoryOp("add", kind = "person", subject = "anh Minh", text = "Anh Minh là trưởng phòng tài chính, phụ trách ngân sách.", key = "Anh Minh vai trò"),
+            MemoryOp("add", kind = "goal", subject = "Khai trương", text = "Khai trương khách sạn trước Tết.", key = "khai-truong", importance = 9),
+            MemoryOp("unknown-op", text = "bỏ qua"),
+            MemoryOp("add", kind = "fact", text = ""), // rỗng => bỏ qua
+        )
+        val p = MemoryBook.plan(emptyList(), ops, sourceConv = 42, now = 5_000)
+        assertEquals(2, p.inserts.size)
+        assertTrue(p.updates.isEmpty())
+        val minh = p.inserts.first { it.first.subject == "anh Minh" }
+        assertEquals("Anh Minh là trưởng phòng tài chính, phụ trách ngân sách.", minh.first.text)
+        assertEquals(2, minh.first.mentions)
+        assertEquals(0L, minh.first.id) // id do Room cấp
+        assertEquals(42L, minh.second)  // nguồn = cuộc đang tóm tắt
+        assertEquals(3, p.inserts.first { it.first.kind == "goal" }.first.importance) // giới hạn 1..3
+    }
+
+    @Test
+    fun memoryPlanUpdatesCompletesAndProtectsPinned() {
+        val existing = listOf(
+            mem(1, "goal", "Khai trương", "Khai trương khách sạn trước Tết.", "khai-truong"),
+            mem(2, "fact", "Bạn", "Bạn thích cà phê đen.", "ca-phe", pinned = true),
+            mem(3, "fact", "Bạn", "Bạn làm ở Hà Nội.", "noi-lam-viec"),
+        )
+        val ops = listOf(
+            MemoryOp("update", id = 3, kind = "fact", subject = "Bạn", text = "Bạn đã chuyển vào Vũng Tàu làm việc.", key = "noi-lam-viec"),
+            MemoryOp("complete", id = 1),
+            MemoryOp("retire", id = 2),             // đã ghim => giữ nguyên
+            MemoryOp("retire", id = 99),            // không tồn tại => bỏ qua
+            MemoryOp("update", id = 77, kind = "date", subject = "Mẹ", text = "Sinh nhật mẹ ngày 12/3.", key = "sinh-nhat-me"), // id lạ => thêm mới
+            // Trùng khoá với mục #3 dù không ghi id => cập nhật, không thêm
+            MemoryOp("add", kind = "fact", subject = "Bạn", text = "Bạn làm việc tại Vũng Tàu.", key = "noi lam viec"),
+        )
+        val p = MemoryBook.plan(existing, ops, sourceConv = 7, now = 9_000)
+        val byId = p.updates.associate { it.first.id to it.first }
+        assertEquals(setOf(1L, 3L), byId.keys)
+        assertEquals(vn.nghenho.data.MemoryStatus.DONE, byId.getValue(1).status)
+        assertEquals("Bạn làm việc tại Vũng Tàu.", byId.getValue(3).text)
+        assertEquals(3, byId.getValue(3).mentions) // 1 + update + add trùng
+        assertEquals(9_000L, byId.getValue(3).lastSeen)
+        assertEquals(1, p.inserts.size)
+        assertEquals("date", p.inserts[0].first.kind)
+    }
+
+    @Test
+    fun memoryNeverStoresSecretsAndLimitsOps() {
+        assertTrue(MemoryBook.isSensitive("Mật khẩu wifi nhà là abc123"))
+        assertTrue(MemoryBook.isSensitive("Số thẻ 4111 1111 1111 1111"))
+        assertTrue(MemoryBook.isSensitive("Số điện thoại anh Minh 0903 123 456"))
+        assertTrue(MemoryBook.isSensitive("Mã OTP là 482913"))
+        assertFalse(MemoryBook.isSensitive("Họp ngân sách lúc 15:00 ngày 2026-12-03"))
+        val ops = listOf(MemoryOp("add", text = "Mật khẩu email là hunter2")) +
+            (1..12).map { MemoryOp("add", kind = "fact", subject = "Bạn", text = "Điều thứ $it", key = "dieu-$it") }
+        val p = MemoryBook.plan(emptyList(), ops, 1, 1)
+        assertEquals(1, p.skippedSensitive)
+        assertEquals(MemoryBook.MAX_OPS, p.inserts.size)
+        assertTrue(p.inserts.none { it.first.text.contains("hunter2") })
+    }
+
+    @Test
+    fun memoryProfileRanksAndFilters() {
+        val day = 86_400_000L
+        val now = 100 * day
+        val items = listOf(
+            mem(1, "fact", "Bạn", "Bạn thích cà phê đen.", pinned = true, t = now - 90 * day),
+            mem(2, "person", "anh Minh", "Anh Minh là trưởng phòng tài chính.", t = now - day),
+            mem(3, "fact", "Bạn", "Điều đã cũ.", status = vn.nghenho.data.MemoryStatus.RETIRED, t = now),
+            mem(4, "goal", "Khai trương", "Khai trương khách sạn.", status = vn.nghenho.data.MemoryStatus.DONE, t = now - 2 * day),
+            mem(5, "goal", "Dự án cũ", "Xong từ lâu.", status = vn.nghenho.data.MemoryStatus.DONE, t = now - 60 * day),
+        )
+        val text = MemoryBook.profileForPrompt(items, now)
+        assertTrue(text, text.contains("#1 [fact] Bạn: Bạn thích cà phê đen. [ghim]"))
+        assertTrue(text, text.contains("#2 [person] anh Minh: Anh Minh là trưởng phòng tài chính."))
+        assertTrue(text, text.contains("#4 [goal] Khai trương: Khai trương khách sạn. [đã xong]"))
+        assertFalse(text, text.contains("Điều đã cũ"))    // RETIRED không đưa vào
+        assertFalse(text, text.contains("Xong từ lâu"))   // mục tiêu xong > 30 ngày
+        // Thứ tự theo loại: fact → person → date → goal
+        assertTrue(text.indexOf("#1 ") < text.indexOf("#2 ") && text.indexOf("#2 ") < text.indexOf("#4 "))
+        // Giới hạn số dòng: chỉ giữ mục điểm cao nhất (mục đã ghim)
+        assertEquals(1, MemoryBook.profileForPrompt(items, now, maxItems = 1).lines().size)
+        assertTrue(MemoryBook.profileForPrompt(items, now, maxItems = 1).contains("#1 "))
+        assertEquals("", MemoryBook.profileForPrompt(emptyList(), now))
+    }
+
+    @Test
+    fun memoryUpdatesParsedFromSummaryAndPrompts() {
+        val ins = Parse.insight(
+            """{"title":"Họp","is_meaningful":true,"memory_updates":[
+               {"op":"add","id":0,"kind":"person","subject":"anh Minh","text":"Anh Minh phụ trách ngân sách.","key":"anh-minh","importance":2},
+               {"op":"update","id":"#12","kind":"goal","subject":"Q4","text":"Báo cáo Q4 gần xong.","key":"q4","importance":3},
+               {"text":"thiếu op"}]}"""
+        )
+        assertEquals(2, ins.memoryOps.size)
+        assertEquals(12L, ins.memoryOps[1].id)
+        assertEquals("person", ins.memoryOps[0].kind)
+        assertTrue(Parse.insight("""{"title":"Cũ"}""").memoryOps.isEmpty())
+        assertEquals(5L, Parse.memoryOps("""```json
+{"memory_updates":[{"op":"add","id":0,"kind":"fact","subject":"Bạn","text":"x","key":"x","importance":1,"conv":5}]}
+```""").single().conv)
+        val required = Prompts.SUMMARY_SCHEMA["required"] as JsonArray
+        assertTrue(required.any { it.jsonPrimitive.content == "memory_updates" })
+        assertTrue((Prompts.MEMORY_SCHEMA["required"] as JsonArray).any { it.jsonPrimitive.content == "memory_updates" })
+        assertTrue(Prompts.summarySystem("vi").contains("memory_updates"))
+        val base = ms(2026, 12, 3, 9, 0)
+        val withProfile = Prompts.summaryUser(base, base + 60_000, "[09:00:00] Bạn: hi", "Thanh", zone, profile = "#2 [person] anh Minh: trưởng phòng")
+        assertTrue(withProfile.contains("HỒ SƠ TRÍ NHỚ DÀI HẠN HIỆN CÓ") && withProfile.contains("#2 [person] anh Minh"))
+        assertTrue(Prompts.summaryUser(base, base, "x", "Thanh", zone, profile = null).contains("memory_updates = []"))
+        val chat = Prompts.chatUser("Anh Minh làm gì?", base, "", emptyList(), emptyList(), emptyList(), profile = "#2 [person] anh Minh: trưởng phòng")
+        assertTrue(chat.contains("HỒ SƠ TRÍ NHỚ DÀI HẠN:"))
+        assertFalse(Prompts.chatUser("q", base, "", emptyList(), emptyList(), emptyList()).contains("HỒ SƠ"))
     }
 
     @Test

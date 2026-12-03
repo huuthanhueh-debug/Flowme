@@ -26,6 +26,8 @@ class App : Application() {
         super.onCreate()
         instance = this
         config = Settings(this)
+        // Mốc bắt đầu có bộ nhớ dài hạn trên máy này (hội thoại tóm tắt trước mốc này có thể "học lại")
+        if (config.memorySince == 0L) config.memorySince = System.currentTimeMillis()
         database = AppDb.create(this)
         Notifs.createChannels(this)
         Net.start(this)
